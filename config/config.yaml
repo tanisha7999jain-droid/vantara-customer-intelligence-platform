@@ -1,0 +1,46 @@
+project:
+  name: Vantara Customer Intelligence Platform
+  version: 1.0.0
+  description: AI-powered customer analytics platform
+
+dataset:
+  name: Online Retail II
+  source: UCI Machine Learning Repository
+  dataset_id: 502
+  url: https://archive.ics.uci.edu/dataset/502/online+retail+ii
+
+paths:
+  raw_data: data/raw
+  processed_data: data/processed
+  models: models_artifacts
+
+features:
+  target_churn: churn
+  target_clv: clv
+  customer_id: CustomerID
+
+training:
+  test_size: 0.2
+  random_state: 42
+
+models:
+  churn:
+    - LogisticRegression
+    - RandomForestClassifier
+
+  clv:
+    - RandomForestRegressor
+
+clustering:
+  algorithms:
+    - KMeans
+    - GaussianMixture
+  random_state: 42
+
+api:
+  host: 0.0.0.0
+  port: 8000
+
+dashboard:
+  title: Vantara Customer Intelligence
+  layout: wide
