@@ -2,10 +2,12 @@
 """Data preparation pipeline for Vantara Customer Intelligence Platform."""
 
 from pathlib import Path
+from io import BytesIO
 import logging
+import urllib.request
+import zipfile
 
 import pandas as pd
-from ucimlrepo import fetch_ucirepo
 
 
 logging.basicConfig(
@@ -13,32 +15,100 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(message)s"
 )
 
-RAW_DIR = Path("data/raw")
-PROCESSED_DIR = Path("data/processed")
+BASE_DIR = Path(__file__).resolve().parent.parent
+RAW_DIR = BASE_DIR / "data" / "raw"
+PROCESSED_DIR = BASE_DIR / "data" / "processed"
+
+DATASET_URL = (
+    "https://archive.ics.uci.edu/static/public/"
+    "502/online+retail+ii.zip"
+)
 
 
-def load_data():
-    """Download and load the UCI Online Retail II dataset."""
-
-    logging.info("Downloading Online Retail II dataset...")
-
-    dataset = fetch_ucirepo(id=502)
-    df = dataset.data.features.copy()
-
-    logging.info("Dataset loaded: %s rows", len(df))
-
-    return df
-
-
-def clean_data(df):
-    """Clean transaction data and identify returns."""
+def standardize_columns(df):
+    """Standardize dataset column names."""
 
     df = df.copy()
-    df.columns = df.columns.str.strip()
+    df.columns = df.columns.astype(str).str.strip()
 
     df = df.rename(columns={
         "Customer ID": "CustomerID"
     })
+
+    return df
+
+
+def load_data():
+    """Download and load both sheets of UCI Online Retail II."""
+
+    RAW_DIR.mkdir(parents=True, exist_ok=True)
+
+    zip_path = RAW_DIR / "online_retail_ii.zip"
+
+    if not zip_path.exists():
+        logging.info("Downloading Online Retail II dataset...")
+
+        try:
+            urllib.request.urlretrieve(DATASET_URL, zip_path)
+        except Exception as error:
+            raise RuntimeError(
+                f"Dataset download failed: {error}"
+            ) from error
+
+    logging.info("Reading dataset ZIP file...")
+
+    try:
+        with zipfile.ZipFile(zip_path, "r") as archive:
+            workbook_names = [
+                name for name in archive.namelist()
+                if name.lower().endswith(".xlsx")
+            ]
+
+            if not workbook_names:
+                raise FileNotFoundError(
+                    "No Excel workbook found in downloaded ZIP file."
+                )
+
+            frames = []
+
+            for workbook_name in workbook_names:
+                logging.info("Reading workbook: %s", workbook_name)
+
+                workbook_data = BytesIO(
+                    archive.read(workbook_name)
+                )
+
+                sheets = pd.read_excel(
+                    workbook_data,
+                    sheet_name=None,
+                    engine="openpyxl"
+                )
+
+                for sheet_name, sheet_df in sheets.items():
+                    if not sheet_df.empty:
+                        frames.append(sheet_df)
+
+            if not frames:
+                raise ValueError("Dataset contains no transaction records.")
+
+            df = pd.concat(frames, ignore_index=True)
+
+    except Exception as error:
+        raise RuntimeError(
+            f"Could not read the downloaded dataset: {error}"
+        ) from error
+
+    df = standardize_columns(df)
+
+    logging.info("Dataset loaded successfully: %s rows", len(df))
+
+    return df
+
+
+def prepare_transactions(df):
+    """Convert transaction columns into usable data types."""
+
+    df = standardize_columns(df)
 
     required = [
         "CustomerID",
@@ -50,8 +120,8 @@ def clean_data(df):
     ]
 
     missing = [
-        col for col in required
-        if col not in df.columns
+        column for column in required
+        if column not in df.columns
     ]
 
     if missing:
@@ -75,36 +145,44 @@ def clean_data(df):
         df["InvoiceDate"], errors="coerce"
     )
 
-    df = df.dropna(subset=[
-        "CustomerID",
-        "InvoiceDate",
-        "Quantity",
-        "Price"
-    ])
+    df = df.dropna(
+        subset=[
+            "CustomerID",
+            "InvoiceDate",
+            "Quantity",
+            "Price"
+        ]
+    )
 
     df = df[df["CustomerID"] > 0].copy()
 
-    # Identify return transactions before filtering.
-    invoice_is_return = (
+    df["IsReturn"] = (
+        (df["Quantity"] < 0) |
         df["Invoice"].astype(str).str.startswith("C")
     )
 
-    df["IsReturn"] = (
-        (df["Quantity"] < 0) |
-        invoice_is_return
-    )
-
-    # Keep return transactions separately for analysis.
     df["TotalAmount"] = (
         df["Quantity"] * df["Price"]
     )
 
-    # Keep only valid purchase transactions.
+    return df
+
+
+def clean_data(df):
+    """Clean transactions and retain valid purchases."""
+
+    df = prepare_transactions(df)
+
     purchases = df[
         (~df["IsReturn"]) &
         (df["Quantity"] > 0) &
         (df["Price"] > 0)
     ].copy()
+
+    logging.info(
+        "Valid purchase transactions: %s",
+        len(purchases)
+    )
 
     return purchases
 
@@ -113,15 +191,14 @@ def create_customer_features(df, all_transactions=None):
     """Create customer-level features and churn labels."""
 
     if df.empty:
-        raise ValueError("No valid purchase transactions found.")
+        raise ValueError(
+            "No valid purchase transactions found."
+        )
+
+    df = df.copy()
 
     max_date = df["InvoiceDate"].max()
-
-    snapshot_date = (
-        max_date - pd.Timedelta(days=90)
-    )
-
-    future_end = max_date
+    snapshot_date = max_date - pd.Timedelta(days=90)
 
     historical = df[
         df["InvoiceDate"] <= snapshot_date
@@ -129,15 +206,14 @@ def create_customer_features(df, all_transactions=None):
 
     future = df[
         (df["InvoiceDate"] > snapshot_date) &
-        (df["InvoiceDate"] <= future_end)
+        (df["InvoiceDate"] <= max_date)
     ].copy()
 
     if historical.empty:
         raise ValueError(
-            "Not enough historical data to create features."
+            "Not enough historical data to create customer features."
         )
 
-    # Historical customer features.
     features = historical.groupby("CustomerID").agg(
         Recency=(
             "InvoiceDate",
@@ -152,36 +228,37 @@ def create_customer_features(df, all_transactions=None):
         LastPurchase=("InvoiceDate", "max")
     )
 
-    # Customer purchase duration.
     features["CustomerTenure"] = (
         features["LastPurchase"] -
         features["FirstPurchase"]
     ).dt.days
 
-    # Purchase frequency per month.
     features["PurchaseFrequency"] = (
         features["Frequency"] /
         (features["CustomerTenure"].clip(lower=1) / 30)
     )
 
-    # Average monthly spending.
     features["AverageMonthlySpend"] = (
         features["Monetary"] /
         (features["CustomerTenure"].clip(lower=30) / 30)
     )
 
-    # Return behaviour using historical transactions only.
     if all_transactions is not None:
-        historical_returns = all_transactions[
-            (all_transactions["InvoiceDate"] <= snapshot_date) &
-            (all_transactions["IsReturn"])
+        transactions = all_transactions.copy()
+
+        historical_returns = transactions[
+            (transactions["InvoiceDate"] <= snapshot_date) &
+            (transactions["IsReturn"])
         ]
 
         return_features = historical_returns.groupby(
             "CustomerID"
         ).agg(
             ReturnCount=("Invoice", "nunique"),
-            ReturnedQuantity=("Quantity", lambda x: x.abs().sum())
+            ReturnedQuantity=(
+                "Quantity",
+                lambda values: values.abs().sum()
+            )
         )
 
         features = features.join(
@@ -201,7 +278,6 @@ def create_customer_features(df, all_transactions=None):
         features["ReturnedQuantity"].fillna(0)
     )
 
-    # Churn: no purchase during the following 90 days.
     future_customers = set(
         future["CustomerID"].unique()
     )
@@ -210,7 +286,7 @@ def create_customer_features(df, all_transactions=None):
         ~features.index.isin(future_customers)
     ).astype(int)
 
-    # Historical spending proxy, NOT predicted future CLV.
+    # Historical spending proxy, not predicted future CLV.
     features["clv"] = features["Monetary"]
 
     features = features.drop(
@@ -223,7 +299,7 @@ def create_customer_features(df, all_transactions=None):
 
 
 def main():
-    """Run the complete customer data pipeline."""
+    """Run the complete customer data preparation pipeline."""
 
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
@@ -232,72 +308,22 @@ def main():
 
     df = load_data()
 
-    # Save original downloaded data.
-    df.to_csv(
-        RAW_DIR / "online_retail_ii.csv",
-        index=False
-    )
+    raw_file = RAW_DIR / "online_retail_ii.csv"
+    df.to_csv(raw_file, index=False)
 
-    # Clean data while retaining return information.
-    clean_df = clean_data(df)
+    logging.info("Raw dataset saved to %s", raw_file)
 
-    logging.info(
-        "Valid purchase transactions: %s",
-        len(clean_df)
-    )
+    all_transactions = prepare_transactions(df)
 
-    # Keep the original cleaned transaction data for return analysis.
-    all_transactions = df.copy()
-
-    all_transactions.columns = (
-        all_transactions.columns.str.strip()
-    )
-
-    all_transactions = all_transactions.rename(
-        columns={"Customer ID": "CustomerID"}
-    )
-
-    all_transactions["CustomerID"] = pd.to_numeric(
-        all_transactions["CustomerID"],
-        errors="coerce"
-    )
-
-    all_transactions["InvoiceDate"] = pd.to_datetime(
-        all_transactions["InvoiceDate"],
-        errors="coerce"
-    )
-
-    all_transactions["Quantity"] = pd.to_numeric(
-        all_transactions["Quantity"],
-        errors="coerce"
-    )
-
-    all_transactions["Price"] = pd.to_numeric(
-        all_transactions["Price"],
-        errors="coerce"
-    )
-
-    all_transactions = all_transactions.dropna(
-        subset=[
-            "CustomerID",
-            "InvoiceDate",
-            "Quantity",
-            "Price"
-        ]
-    )
-
-    all_transactions = all_transactions[
-        all_transactions["CustomerID"] > 0
+    clean_df = all_transactions[
+        (~all_transactions["IsReturn"]) &
+        (all_transactions["Quantity"] > 0) &
+        (all_transactions["Price"] > 0)
     ].copy()
 
-    all_transactions["IsReturn"] = (
-        (all_transactions["Quantity"] < 0) |
-        all_transactions["Invoice"].astype(str).str.startswith("C")
-    )
-
-    all_transactions["TotalAmount"] = (
-        all_transactions["Quantity"] *
-        all_transactions["Price"]
+    logging.info(
+        "Clean purchase records: %s",
+        len(clean_df)
     )
 
     customer_features = create_customer_features(
@@ -336,4 +362,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
