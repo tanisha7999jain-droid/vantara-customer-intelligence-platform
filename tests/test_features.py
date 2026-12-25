@@ -35,6 +35,35 @@ def sample_transactions():
     })
 
 
+def prepare_all_transactions():
+    """Prepare all transactions, including returns, for feature testing."""
+
+    data = sample_transactions().copy()
+
+    data = data.rename(columns={"Customer ID": "CustomerID"})
+    data["CustomerID"] = pd.to_numeric(
+        data["CustomerID"], errors="coerce"
+    )
+    data["InvoiceDate"] = pd.to_datetime(
+        data["InvoiceDate"], errors="coerce"
+    )
+    data["Quantity"] = pd.to_numeric(
+        data["Quantity"], errors="coerce"
+    )
+    data["Price"] = pd.to_numeric(
+        data["Price"], errors="coerce"
+    )
+
+    data["IsReturn"] = (
+        (data["Quantity"] < 0)
+        | data["Invoice"].astype(str).str.startswith("C")
+    )
+
+    return data.dropna(
+        subset=["CustomerID", "InvoiceDate", "Quantity", "Price"]
+    )
+
+
 def test_clean_data_removes_returns():
     """Check that return transactions are removed."""
 
@@ -49,14 +78,21 @@ def test_clean_data_calculates_total_amount():
     data = clean_data(sample_transactions())
 
     assert "TotalAmount" in data.columns
-    assert (data["TotalAmount"] == data["Quantity"] * data["Price"]).all()
+    assert (
+        data["TotalAmount"] == data["Quantity"] * data["Price"]
+    ).all()
 
 
 def test_create_customer_features():
-    """Check that customer features are generated."""
+    """Check that all expected customer features are generated."""
 
-    data = clean_data(sample_transactions())
-    features = create_customer_features(data)
+    all_transactions = prepare_all_transactions()
+    purchases = clean_data(sample_transactions())
+
+    features = create_customer_features(
+        purchases,
+        all_transactions=all_transactions
+    )
 
     expected_columns = [
         "Recency",
@@ -68,6 +104,8 @@ def test_create_customer_features():
         "CustomerTenure",
         "PurchaseFrequency",
         "AverageMonthlySpend",
+        "ReturnCount",
+        "ReturnedQuantity",
         "churn",
         "clv"
     ]
@@ -81,20 +119,44 @@ def test_create_customer_features():
 def test_churn_labels():
     """Check that churn labels are generated correctly."""
 
-    data = clean_data(sample_transactions())
-    features = create_customer_features(data)
+    all_transactions = prepare_all_transactions()
+    purchases = clean_data(sample_transactions())
+
+    features = create_customer_features(
+        purchases,
+        all_transactions=all_transactions
+    )
 
     assert features.loc[101, "churn"] == 0
     assert features.loc[102, "churn"] == 1
 
 
+def test_return_features():
+    """Check that customer return behaviour is calculated."""
+
+    all_transactions = prepare_all_transactions()
+    purchases = clean_data(sample_transactions())
+
+    features = create_customer_features(
+        purchases,
+        all_transactions=all_transactions
+    )
+
+    assert features.loc[102, "ReturnCount"] == 1
+    assert features.loc[102, "ReturnedQuantity"] == 1
+
+
 def test_customer_features_have_valid_values():
     """Check that customer features contain valid values."""
 
-    data = clean_data(sample_transactions())
-    features = create_customer_features(data)
+    purchases = clean_data(sample_transactions())
+    features = create_customer_features(purchases)
 
     assert (features["Frequency"] > 0).all()
     assert (features["Monetary"] > 0).all()
     assert features["churn"].isin([0, 1]).all()
+    assert (features["ReturnCount"] >= 0).all()
+    assert (features["ReturnedQuantity"] >= 0).all()
 
+
+  
